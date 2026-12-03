@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Vherbaut\DataMigrations\Tests;
 
 use Illuminate\Foundation\Application;
-use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Foundation\Testing\DatabaseMigrations;
 use Orchestra\Testbench\TestCase as BaseTestCase;
 use Vherbaut\DataMigrations\DataMigrationsServiceProvider;
 
@@ -14,7 +14,8 @@ use Vherbaut\DataMigrations\DataMigrationsServiceProvider;
  */
 abstract class TestCase extends BaseTestCase
 {
-    use RefreshDatabase;
+    // The tests create tables: MySQL commits implicitly on DDL, which rules RefreshDatabase out.
+    use DatabaseMigrations;
 
     /**
      * Get package providers.
@@ -38,16 +39,43 @@ abstract class TestCase extends BaseTestCase
     protected function defineEnvironment($app): void
     {
         $app['config']->set('database.default', 'testing');
-        $app['config']->set('database.connections.testing', [
-            'driver' => 'sqlite',
-            'database' => ':memory:',
-            'prefix' => '',
-        ]);
+        $app['config']->set('database.connections.testing', $this->getTestConnection());
 
         $app['config']->set('cache.default', 'array');
 
         $app['config']->set('data-migrations.path', $this->getTestMigrationPath());
         $app['config']->set('data-migrations.table', 'data_migrations');
+    }
+
+    /**
+     * Get the database connection, SQLite in memory unless TEST_DB_DRIVER says otherwise.
+     *
+     * The whole database is dropped before each test: never point TEST_DB_DATABASE to one you want to keep.
+     *
+     * @return array<string, mixed>
+     */
+    protected function getTestConnection(): array
+    {
+        $driver = (string) env('TEST_DB_DRIVER', 'sqlite');
+
+        if ($driver === 'sqlite') {
+            return [
+                'driver' => 'sqlite',
+                'database' => ':memory:',
+                'prefix' => '',
+            ];
+        }
+
+        return [
+            'driver' => $driver,
+            'host' => env('TEST_DB_HOST', '127.0.0.1'),
+            'port' => env('TEST_DB_PORT'),
+            'database' => env('TEST_DB_DATABASE', 'data_migrations_test'),
+            'username' => env('TEST_DB_USERNAME'),
+            'password' => env('TEST_DB_PASSWORD'),
+            'charset' => $driver === 'mysql' ? 'utf8mb4' : 'utf8',
+            'prefix' => '',
+        ];
     }
 
     /**
@@ -84,6 +112,7 @@ abstract class TestCase extends BaseTestCase
     protected function tearDown(): void
     {
         $this->cleanupTestMigrations();
+        $this->app?->detectEnvironment(fn (): string => 'testing');
         parent::tearDown();
     }
 

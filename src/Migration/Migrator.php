@@ -10,6 +10,7 @@ use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Support\Collection;
 use Throwable;
 use Vherbaut\DataMigrations\Contracts\BackupServiceInterface;
+use Vherbaut\DataMigrations\Contracts\EnforcesTimeout;
 use Vherbaut\DataMigrations\Contracts\MigrationFileResolverInterface;
 use Vherbaut\DataMigrations\Contracts\MigrationInterface;
 use Vherbaut\DataMigrations\Contracts\MigrationRepositoryInterface;
@@ -19,12 +20,21 @@ use Vherbaut\DataMigrations\Events\DataMigrationEnded;
 use Vherbaut\DataMigrations\Events\DataMigrationFailed;
 use Vherbaut\DataMigrations\Events\DataMigrationStarted;
 use Vherbaut\DataMigrations\Events\NoPendingDataMigrations;
+use Vherbaut\DataMigrations\Exceptions\MigrationException;
+use Vherbaut\DataMigrations\Exceptions\TimeoutException;
 
 /**
  * Orchestrates data migration execution.
  */
 class Migrator implements MigratorInterface
 {
+    /**
+     * Seconds left to a migration to stop by itself before PHP kills the process.
+     *
+     * @var int
+     */
+    protected const TIMEOUT_GRACE_SECONDS = 60;
+
     /**
      * The migration repository implementation.
      *
@@ -115,7 +125,14 @@ class Migrator implements MigratorInterface
     public function run(array $options = []): array
     {
         $this->notes = [];
+
+        /** @var array<int, string> $retried */
+        $retried = $options['retry'] ?? [];
         $migrations = $this->getPendingMigrations();
+
+        if ($retried !== []) {
+            $migrations = $this->sortMigrationFiles([...$migrations, ...$retried]);
+        }
 
         if (count($migrations) === 0) {
             $this->note('<info>Nothing to migrate.</info>');
@@ -132,6 +149,10 @@ class Migrator implements MigratorInterface
         $ran = [];
 
         foreach ($migrations as $file) {
+            if (in_array($file, $retried, true)) {
+                $this->releaseInterruptedMigration($file, $options);
+            }
+
             $this->runMigration($file, $batch, $options);
             $ran[] = $file;
 
@@ -141,6 +162,54 @@ class Migrator implements MigratorInterface
         }
 
         return $ran;
+    }
+
+    /**
+     * Sort migration files by name, whatever their directory.
+     *
+     * @param array<int, string> $files
+     * @return array<int, string>
+     */
+    private function sortMigrationFiles(array $files): array
+    {
+        $files = array_values(array_unique($files));
+
+        usort($files, fn (string $left, string $right): int => strcmp(basename($left), basename($right)));
+
+        return $files;
+    }
+
+    /**
+     * Record an interrupted migration as failed, so that its run can be logged again.
+     *
+     * @param string $file
+     * @param array<string, mixed> $options
+     * @return void
+     */
+    private function releaseInterruptedMigration(string $file, array $options): void
+    {
+        if ($options['dry-run'] ?? false) {
+            return;
+        }
+
+        $this->repository->logFailed($this->getMigrationName($file), 'Interrupted before completion.');
+    }
+
+    /**
+     * Whether the next run may replay the migration by itself: a migration timed out outside a
+     * transaction stays recorded as running, its first rows would be transformed twice.
+     *
+     * @param MigrationInterface $migration
+     * @param Throwable $exception
+     * @return bool
+     */
+    private function canBeReplayed(MigrationInterface $migration, Throwable $exception): bool
+    {
+        if (! $exception instanceof TimeoutException) {
+            return true;
+        }
+
+        return $this->shouldUseTransaction($migration);
     }
 
     /**
@@ -190,7 +259,10 @@ class Migrator implements MigratorInterface
             $this->note("<info>Migrated:</info> {$name} ({$durationMs}ms, {$migration->getRowsAffected()} rows)");
             $this->fireEvent(new DataMigrationEnded($migration, $name, 'up', $migration->getRowsAffected(), $durationMs));
         } catch (Throwable $e) {
-            $this->repository->logFailed($name, $e->getMessage());
+            if ($this->canBeReplayed($migration, $e)) {
+                $this->repository->logFailed($name, $e->getMessage());
+            }
+
             $this->note("<error>Failed:</error> {$name} - {$e->getMessage()}");
             $this->fireEvent(new DataMigrationFailed($migration, $name, 'up', $e));
 
@@ -211,6 +283,7 @@ class Migrator implements MigratorInterface
     {
         $this->applyTimeout($migration);
         $this->runAutoBackup($migration, $name);
+        $this->enforceTimeout($migration, $name);
 
         $useTransaction = $this->shouldUseTransaction($migration);
 
@@ -233,20 +306,52 @@ class Migrator implements MigratorInterface
      */
     protected function applyTimeout(MigrationInterface $migration): void
     {
-        $timeout = $migration->getTimeout();
+        $timeout = $this->resolveTimeout($migration);
 
-        // If migration timeout is 0, use config default
-        if ($timeout === 0) {
-            /** @var int $timeout */
-            $timeout = config('data-migrations.timeout', 0);
-        }
-
-        // If timeout is null or 0, no limit
-        if ($timeout === null || $timeout === 0) {
+        if ($timeout === null) {
             return;
         }
 
         set_time_limit($timeout);
+    }
+
+    /**
+     * Let the migration stop by itself once its timeout has elapsed, before PHP kills the process.
+     *
+     * @param MigrationInterface $migration
+     * @param string $name
+     * @return void
+     */
+    protected function enforceTimeout(MigrationInterface $migration, string $name): void
+    {
+        $timeout = $this->resolveTimeout($migration);
+
+        if ($timeout === null) {
+            return;
+        }
+
+        if ($migration instanceof EnforcesTimeout) {
+            $migration->enforceTimeout($name, $timeout);
+            set_time_limit(min($timeout, PHP_INT_MAX - self::TIMEOUT_GRACE_SECONDS) + self::TIMEOUT_GRACE_SECONDS);
+        }
+    }
+
+    /**
+     * Get the timeout in seconds from the migration, or from the config when it is 0 (null or negative = no limit).
+     *
+     * @param MigrationInterface $migration
+     * @return int|null
+     */
+    private function resolveTimeout(MigrationInterface $migration): ?int
+    {
+        $timeout = $migration->getTimeout();
+
+        if ($timeout === 0) {
+            /** @var int|null $timeout */
+            $timeout = config('data-migrations.timeout', 0);
+        }
+
+        return $timeout > 0 ? $timeout : null;
     }
 
     /**
@@ -255,6 +360,7 @@ class Migrator implements MigratorInterface
      * @param MigrationInterface $migration
      * @param string $name
      * @return void
+     * @throws MigrationException
      */
     protected function runAutoBackup(MigrationInterface $migration, string $name): void
     {
@@ -265,25 +371,23 @@ class Migrator implements MigratorInterface
             return;
         }
 
-        if (! $this->backupService->isAvailable()) {
-            $this->note('<fg=yellow>Auto backup enabled but backup service not available.</>');
-
-            return;
-        }
-
         $tables = $migration->getAffectedTables();
 
         if (count($tables) === 0) {
             return;
         }
 
+        if (! $this->backupService->isAvailable()) {
+            throw new MigrationException('Auto backup is enabled but the backup service is not available. The migration was not run.');
+        }
+
         $this->note('<comment>Creating backup before migration...</comment>');
 
-        if ($this->backupService->backupTables($tables, $name)) {
-            $this->note('<info>Backup created successfully.</info>');
-        } else {
-            $this->note('<fg=yellow>Backup failed, continuing with migration...</>');
+        if (! $this->backupService->backupTables($tables, $name)) {
+            throw new MigrationException('Backup failed. The migration was not run.');
         }
+
+        $this->note('<info>Backup created successfully.</info>');
     }
 
     /**

@@ -98,7 +98,7 @@ it('paginates chunk by key instead of offset', function (): void {
 
     $queries = array_column(DB::getQueryLog(), 'query');
 
-    expect($queries[1])->toContain('"id" > ?')
+    expect($queries[1])->toContain(DB::getQueryGrammar()->wrap('id').' > ?')
         ->and(implode(' ', $queries))->not->toContain('offset');
 });
 
@@ -238,6 +238,6 @@ it('only updates rows matching the predicate inside the key range', function ():
     );
 
     expect($affected)->toBe(4)
-        ->and(DB::table('chunk_items')->where('id', 3)->value('flag'))->toBe(0)
+        ->and((bool) DB::table('chunk_items')->where('id', 3)->value('flag'))->toBeFalse()
         ->and(DB::table('chunk_items')->where('flag', true)->count())->toBe(4);
 });
