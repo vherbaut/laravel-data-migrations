@@ -11,12 +11,14 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use ReflectionMethod;
 use Vherbaut\DataMigrations\Concerns\TracksProgress;
+use Vherbaut\DataMigrations\Contracts\EnforcesTimeout;
 use Vherbaut\DataMigrations\Contracts\MigrationInterface;
+use Vherbaut\DataMigrations\Exceptions\TimeoutException;
 
 /**
  * Abstract base class for data migrations.
  */
-abstract class DataMigration implements MigrationInterface
+abstract class DataMigration implements EnforcesTimeout, MigrationInterface
 {
     use TracksProgress;
 
@@ -89,6 +91,41 @@ abstract class DataMigration implements MigrationInterface
      * @var int
      */
     protected int $rowsAffected = 0;
+
+    /**
+     * Number of rows updated by chunkUpdate(), reported when the migration never calls affected().
+     *
+     * @var int
+     */
+    private int $chunkUpdatedRows = 0;
+
+    /**
+     * Whether the migration counts its affected rows itself.
+     *
+     * @var bool
+     */
+    private bool $countsAffectedRows = false;
+
+    /**
+     * Monotonic time in seconds after which the migration must stop (null = no limit).
+     *
+     * @var float|null
+     */
+    private ?float $timeoutDeadline = null;
+
+    /**
+     * Migration name reported by the timeout exception.
+     *
+     * @var string
+     */
+    private string $timeoutName = '';
+
+    /**
+     * Number of seconds granted to the migration.
+     *
+     * @var int
+     */
+    private int $timeoutSeconds = 0;
 
     /**
      * Run the data migration.
@@ -187,6 +224,7 @@ abstract class DataMigration implements MigrationInterface
 
         $this->db()->table($table)->chunkById($chunkSize, function ($records) use ($callback, &$processed): bool {
             foreach ($records as $record) {
+                $this->guardTimeout();
                 $callback($record);
                 $processed++;
                 $this->incrementProgress();
@@ -214,6 +252,7 @@ abstract class DataMigration implements MigrationInterface
         $column = $column ?? $this->chunkColumn;
 
         foreach ($this->db()->table($table)->lazyById($chunkSize, $column) as $record) {
+            $this->guardTimeout();
             $callback($record);
             $processed++;
             $this->incrementProgress();
@@ -244,6 +283,8 @@ abstract class DataMigration implements MigrationInterface
         $lastKey = null;
 
         do {
+            $this->guardTimeout();
+
             $selection = $this->db()->table($table);
             $whereCallback($selection);
 
@@ -262,6 +303,7 @@ abstract class DataMigration implements MigrationInterface
 
             $affected = $update->whereBetween($column, [$keys->first(), $keys->last()])->update($updates);
             $totalAffected += $affected;
+            $this->chunkUpdatedRows += $affected;
             $lastKey = $keys->last();
 
             $this->addProgress($affected);
@@ -334,6 +376,26 @@ abstract class DataMigration implements MigrationInterface
     protected function affected(int $count = 1): void
     {
         $this->rowsAffected += $count;
+        $this->countsAffectedRows = true;
+    }
+
+    /**
+     * Stop the migration once its timeout has elapsed.
+     *
+     * @return void
+     * @throws TimeoutException
+     */
+    private function guardTimeout(): void
+    {
+        if ($this->timeoutDeadline === null) {
+            return;
+        }
+
+        if (hrtime(true) / 1e9 < $this->timeoutDeadline) {
+            return;
+        }
+
+        throw TimeoutException::forMigration($this->timeoutName, $this->timeoutSeconds);
     }
 
     /*
@@ -389,7 +451,11 @@ abstract class DataMigration implements MigrationInterface
      */
     public function getRowsAffected(): int
     {
-        return $this->rowsAffected;
+        if ($this->countsAffectedRows || $this->rowsAffected !== 0) {
+            return $this->rowsAffected;
+        }
+
+        return $this->chunkUpdatedRows;
     }
 
     /**
@@ -423,5 +489,19 @@ abstract class DataMigration implements MigrationInterface
     public function getTimeout(): ?int
     {
         return $this->timeout;
+    }
+
+    /**
+     * Start the timeout, checked by the chunk helpers before each unit of work.
+     *
+     * @param string $name
+     * @param int $seconds
+     * @return void
+     */
+    public function enforceTimeout(string $name, int $seconds): void
+    {
+        $this->timeoutName = $name;
+        $this->timeoutSeconds = $seconds;
+        $this->timeoutDeadline = hrtime(true) / 1e9 + $seconds;
     }
 }

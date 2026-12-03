@@ -7,7 +7,10 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Vherbaut\DataMigrations\Contracts\BackupServiceInterface;
 use Vherbaut\DataMigrations\Contracts\MigrationFileResolverInterface;
+use Vherbaut\DataMigrations\Contracts\MigrationInterface;
 use Vherbaut\DataMigrations\Contracts\MigrationRepositoryInterface;
+use Vherbaut\DataMigrations\Exceptions\MigrationException;
+use Vherbaut\DataMigrations\Exceptions\TimeoutException;
 use Vherbaut\DataMigrations\Migration\Migrator;
 
 beforeEach(function (): void {
@@ -98,12 +101,12 @@ it('never wraps the migration in a transaction in never mode', function (): void
         ->and(DB::table('widgets')->count())->toBe(1);
 });
 
-it('applies the migration timeout with set_time_limit', function (): void {
+it('sets the PHP time limit one minute after the migration timeout', function (): void {
     $this->createTestMigration('with_timeout', dataMigrationContent('', 'protected ?int $timeout = 300;'));
 
     $this->migrator->run();
 
-    expect(ini_get('max_execution_time'))->toBe('300');
+    expect(ini_get('max_execution_time'))->toBe('360');
 });
 
 it('applies the config timeout when the migration timeout is zero', function (): void {
@@ -113,7 +116,7 @@ it('applies the config timeout when the migration timeout is zero', function ():
 
     $this->migrator->run();
 
-    expect(ini_get('max_execution_time'))->toBe('250');
+    expect(ini_get('max_execution_time'))->toBe('310');
 });
 
 it('leaves the time limit untouched when the migration timeout is null', function (): void {
@@ -161,7 +164,7 @@ it('skips the backup when the migration declares no affected tables', function (
     expect($this->backup->calls)->toBe([]);
 });
 
-it('notes that the backup service is unavailable and still runs the migration', function (): void {
+it('aborts the migration when the backup service is unavailable', function (): void {
     config()->set('data-migrations.safety.auto_backup', true);
     $this->backup->available = false;
 
@@ -170,14 +173,13 @@ it('notes that the backup service is unavailable and still runs the migration', 
         "protected array \$affectedTables = ['widgets'];",
     ));
 
-    $this->migrator->run();
-
-    expect($this->backup->calls)->toBe([])
-        ->and($this->migrator->getNotes())->toContain('<fg=yellow>Auto backup enabled but backup service not available.</>')
-        ->and(DB::table('widgets')->count())->toBe(1);
+    expect(fn () => $this->migrator->run())->toThrow(MigrationException::class, 'backup service is not available')
+        ->and($this->backup->calls)->toBe([])
+        ->and(DB::table('widgets')->count())->toBe(0)
+        ->and(DB::table('data_migrations')->value('status'))->toBe('failed');
 });
 
-it('continues when the backup fails', function (): void {
+it('aborts the migration when the backup fails', function (): void {
     config()->set('data-migrations.safety.auto_backup', true);
     $this->backup->result = false;
 
@@ -186,11 +188,179 @@ it('continues when the backup fails', function (): void {
         "protected array \$affectedTables = ['widgets'];",
     ));
 
+    expect(fn () => $this->migrator->run())->toThrow(MigrationException::class, 'Backup failed')
+        ->and(DB::table('widgets')->count())->toBe(0)
+        ->and(DB::table('data_migrations')->value('status'))->toBe('failed');
+});
+
+it('runs a migration without affected tables when the backup service is unavailable', function (): void {
+    config()->set('data-migrations.safety.auto_backup', true);
+    $this->backup->available = false;
+
+    $this->createTestMigration('backup_not_needed', dataMigrationContent("DB::table('widgets')->insert(['name' => 'one']);"));
+
     $this->migrator->run();
 
-    expect($this->migrator->getNotes())->toContain('<fg=yellow>Backup failed, continuing with migration...</>')
-        ->and(DB::table('widgets')->count())->toBe(1)
-        ->and(DB::table('data_migrations')->value('status'))->toBe('completed');
+    expect(DB::table('widgets')->count())->toBe(1);
+});
+
+it('fails a migration whose chunk loop outlives the timeout and rolls its changes back', function (): void {
+    DB::table('widgets')->insert([['name' => 'one'], ['name' => 'two'], ['name' => 'three']]);
+
+    $file = $this->createTestMigration('slow_chunks', dataMigrationContent(
+        "\$this->chunk('widgets', function (object \$widget): void {
+            DB::table('widgets')->where('id', \$widget->id)->update(['name' => 'seen']);
+            usleep(600000);
+        });",
+        'protected ?int $timeout = 1;',
+    ));
+
+    expect(fn () => $this->migrator->run())
+        ->toThrow(TimeoutException::class, "Migration '{$this->migrator->getMigrationName($file)}' exceeded the timeout limit of 1 seconds.")
+        ->and(DB::table('widgets')->where('name', 'seen')->count())->toBe(0)
+        ->and(DB::table('data_migrations')->value('status'))->toBe('failed');
+});
+
+it('fails a migration whose chunkUpdate outlives the timeout', function (): void {
+    DB::table('widgets')->insert([['name' => 'one'], ['name' => 'two'], ['name' => 'three']]);
+
+    $this->createTestMigration('slow_chunk_update', dataMigrationContent(
+        "\$this->chunkUpdate('widgets', ['name' => 'seen'], function (): void { usleep(300000); }, 1);",
+        'protected ?int $timeout = 1;',
+    ));
+
+    expect(fn () => $this->migrator->run())->toThrow(TimeoutException::class);
+});
+
+it('leaves a migration timed out outside a transaction as running so that it is not replayed by itself', function (): void {
+    DB::table('widgets')->insert([['name' => 'one'], ['name' => 'two'], ['name' => 'three']]);
+
+    $this->createTestMigration('slow_without_transaction', dataMigrationContent(
+        "\$this->chunk('widgets', function (object \$widget): void {
+            DB::table('widgets')->where('id', \$widget->id)->update(['name' => \$widget->name.'!']);
+            usleep(600000);
+        });",
+        'protected ?int $timeout = 1; protected bool $withinTransaction = false;',
+    ));
+
+    expect(fn () => $this->migrator->run())->toThrow(TimeoutException::class)
+        ->and(DB::table('data_migrations')->value('status'))->toBe('running')
+        ->and($this->migrator->run())->toBe([])
+        ->and(DB::table('widgets')->orderBy('id')->pluck('name')->all())->toBe(['one!', 'two!', 'three']);
+});
+
+it('treats out of range timeouts as unlimited', function (string $timeout): void {
+    DB::table('widgets')->insert(['name' => 'one']);
+
+    $this->createTestMigration('odd_timeout', dataMigrationContent(
+        "\$this->chunk('widgets', function (): void {});",
+        "protected ?int \$timeout = {$timeout};",
+    ));
+
+    $this->migrator->run();
+
+    expect(DB::table('data_migrations')->value('status'))->toBe('completed');
+})->with(['-1', 'PHP_INT_MAX']);
+
+it('runs the backup under the time limit of its own migration', function (): void {
+    config()->set('data-migrations.safety.auto_backup', true);
+
+    $limits = [];
+    $backup = new class($limits) implements BackupServiceInterface
+    {
+        /** @param array<int, string> $limits */
+        public function __construct(public array &$limits) {}
+
+        public function backupTables(array $tables, string $migrationName): bool
+        {
+            $this->limits[] = (string) ini_get('max_execution_time');
+
+            return true;
+        }
+
+        public function isAvailable(): bool
+        {
+            return true;
+        }
+    };
+    $migrator = new Migrator(app(MigrationRepositoryInterface::class), app('db'), app(MigrationFileResolverInterface::class), $backup);
+
+    $tables = "protected array \$affectedTables = ['widgets'];";
+    $this->createTestMigration('a_short', dataMigrationContent('', "{$tables} protected ?int \$timeout = 90;"));
+    $this->createTestMigration('b_long', dataMigrationContent('', "{$tables} protected ?int \$timeout = 3600;"));
+
+    $migrator->run();
+
+    expect($limits)->toBe(['90', '3600']);
+});
+
+it('keeps an explicit count of zero after chunkUpdate', function (): void {
+    DB::table('widgets')->insert(['name' => 'one']);
+
+    $this->createTestMigration('explicit_zero', dataMigrationContent(
+        "\$this->chunkUpdate('widgets', ['name' => 'seen'], function (): void {}); \$this->affected(0);",
+    ));
+
+    $this->migrator->run();
+
+    expect(DB::table('data_migrations')->value('rows_affected'))->toBe(0);
+});
+
+it('only releases an interrupted migration right before running it', function (): void {
+    $failing = $this->createTestMigration('a_failing', dataMigrationContent("throw new RuntimeException('boom');"));
+    $interrupted = $this->createTestMigration('b_interrupted', dataMigrationContent());
+    insertDataMigrationRecord(basename($interrupted, '.php'), 1, 'running');
+
+    expect(fn () => $this->migrator->run(['retry' => [$interrupted]]))->toThrow(RuntimeException::class);
+
+    expect(DB::table('data_migrations')->where('migration', basename($interrupted, '.php'))->value('status'))->toBe('running')
+        ->and(DB::table('data_migrations')->where('migration', basename($failing, '.php'))->value('status'))->toBe('failed');
+});
+
+it('completes a migration whose work is already done when the timeout elapses', function (): void {
+    $this->createTestMigration('late_single_statement', dataMigrationContent(
+        "DB::table('widgets')->insert(['name' => 'one']); usleep(1100000); \$this->affected(1);",
+        'protected ?int $timeout = 1;',
+    ));
+
+    $this->migrator->run();
+
+    expect(DB::table('data_migrations')->value('status'))->toBe('completed');
+});
+
+it('keeps supporting migrators overriding applyTimeout with its original signature', function (): void {
+    $migrator = new class(app(MigrationRepositoryInterface::class), app('db'), app(MigrationFileResolverInterface::class), $this->backup) extends Migrator
+    {
+        protected function applyTimeout(MigrationInterface $migration): void {}
+    };
+
+    $this->createTestMigration('custom_migrator', dataMigrationContent());
+
+    expect($migrator->run())->toHaveCount(1);
+});
+
+it('records the rows updated by chunkUpdate when the migration never calls affected', function (): void {
+    DB::table('widgets')->insert([['name' => 'one'], ['name' => 'two']]);
+
+    $this->createTestMigration('chunk_update_rows', dataMigrationContent(
+        "\$this->chunkUpdate('widgets', ['name' => 'seen'], function (): void {}, 1);",
+    ));
+
+    $this->migrator->run();
+
+    expect(DB::table('data_migrations')->value('rows_affected'))->toBe(2);
+});
+
+it('does not count the rows of chunkUpdate twice when the migration calls affected', function (): void {
+    DB::table('widgets')->insert([['name' => 'one'], ['name' => 'two']]);
+
+    $this->createTestMigration('chunk_update_counted', dataMigrationContent(
+        "\$this->affected(\$this->chunkUpdate('widgets', ['name' => 'seen'], function (): void {}, 1));",
+    ));
+
+    $this->migrator->run();
+
+    expect(DB::table('data_migrations')->value('rows_affected'))->toBe(2);
 });
 
 it('does not log a start record during a dry run', function (): void {

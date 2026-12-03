@@ -49,6 +49,66 @@ jobs:
       - name: Run tests
         run: vendor/bin/pest
 
+  databases:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - database: MySQL 8.4
+            driver: mysql
+            port: 3306
+            username: root
+          - database: PostgreSQL 17
+            driver: pgsql
+            port: 5432
+            username: postgres
+
+    name: ${{ matrix.database }}
+
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: secret
+          MYSQL_DATABASE: data_migrations_test
+        ports:
+          - 3306:3306
+        options: --health-cmd="mysqladmin ping -h 127.0.0.1 -psecret" --health-interval=5s --health-timeout=5s --health-retries=20
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: data_migrations_test
+        ports:
+          - 5432:5432
+        options: --health-cmd=pg_isready --health-interval=5s --health-timeout=5s --health-retries=20
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: 8.4
+          extensions: dom, curl, libxml, mbstring, zip, pcntl, pdo, pdo_sqlite, pdo_mysql, pdo_pgsql
+          coverage: none
+
+      - name: Install dependencies
+        run: |
+          composer require "laravel/framework:12.*" --no-interaction --no-update
+          composer update --prefer-dist --no-interaction --no-progress
+
+      - name: Run tests
+        run: vendor/bin/pest
+        env:
+          TEST_DB_DRIVER: ${{ matrix.driver }}
+          TEST_DB_PORT: ${{ matrix.port }}
+          TEST_DB_USERNAME: ${{ matrix.username }}
+          TEST_DB_PASSWORD: secret
+
   phpstan:
     runs-on: ubuntu-latest
     name: PHPStan (Laravel ${{ matrix.laravel }})

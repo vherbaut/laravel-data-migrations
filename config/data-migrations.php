@@ -29,9 +29,8 @@ return [
     | Default Chunk Size
     |--------------------------------------------------------------------------
     |
-    | When processing large datasets, migrations can be chunked to avoid
-    | memory issues. This is the default chunk size used when not specified
-    | in the migration itself.
+    | Not used: each migration sets its own chunk size with its $chunkSize
+    | property (1000 by default).
     |
     */
     'chunk_size' => 1000,
@@ -41,7 +40,8 @@ return [
     | Default Timeout
     |--------------------------------------------------------------------------
     |
-    | Maximum execution time in seconds for a single data migration.
+    | Maximum execution time in seconds for a single data migration, checked
+    | by the chunk helpers before each unit of work.
     | Set to 0 for unlimited. Individual migrations can override this.
     |
     */
@@ -89,7 +89,8 @@ return [
         // Maximum rows that can be affected without confirmation
         'confirm_threshold' => 10000,
 
-        // Automatically backup affected tables (requires spatie/laravel-backup)
+        // Back the database up before migrations declaring $affectedTables, and
+        // do not run them when it fails (requires spatie/laravel-backup)
         'auto_backup' => false,
     ],
 

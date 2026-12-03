@@ -8,6 +8,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+
+## [1.3.0] - 2026-12-03
+
+### Added
+
+- `data:migrate --retry-interrupted`, running again the migrations a killed process left recorded as `running`
+- `Contracts\EnforcesTimeout`, implemented by `DataMigration`
+- CI job running the test suite on MySQL 8.4 and PostgreSQL 17
+
+### Changed
+
+- **With `safety.auto_backup` enabled, a migration declaring `$affectedTables` no longer runs without its backup.** When the backup fails or the service is unavailable (spatie/laravel-backup missing, or a custom `BackupServiceInterface` returning `false`), it is recorded as `failed`, a `MigrationException` is thrown and the following migrations do not run. `data:fresh` deletes the tracking records before the first backup, and `run_after_migrate` does not change the exit code of `migrate`: check the backup before upgrading
+- **The timeout is now real elapsed time.** `chunk()`, `chunkLazy()` and `chunkUpdate()` check it before each unit of work and throw a `TimeoutException`. On Linux, PHP did not count the time spent waiting for the database: raise or remove a `timeout` your migrations exceed today. Inside a transaction the migration is rolled back and recorded as `failed`. Outside, it stays `running` and only `--retry-interrupted` runs it again. Catching every exception around a chunk helper also catches the timeout. `set_time_limit()` is called with one more minute, as a last resort
+- **`data:migrate` fails when a migration is still recorded as `running`.** It exits with code 1 without running anything, until `--retry-interrupted` is passed. With several servers, pass `--isolated`. Before upgrading, check `data:status` for `running` migrations left by an older version
+- A negative timeout means no limit
+- The README is shorter, the reference moved to `docs/` (English) and `docs/fr/` (French)
+
+### Fixed
+
+- `data:migrate` silently took a migration interrupted halfway for a completed one
+- The rows updated by `chunkUpdate()` are recorded as affected rows when the migration never calls `affected()`. They were recorded as 0. `DataMigrationEnded` carries the same count, for `down()` too
+- Documentation: removed an example whose `down()` truncated a table, and the claims about dry runs, backups limited to the affected tables, the `chunk_size` config key (not used) and the author of a run
+
 ## [1.2.0] - 2026-08-28
 
 - Events `DataMigrationStarted`, `DataMigrationEnded`, `DataMigrationFailed` and `NoPendingDataMigrations`, dispatched by the migrator around `up()` and `down()` (never during a dry run). `Migrator` accepts an optional event dispatcher as fifth constructor argument
@@ -145,7 +168,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clean separation of concerns
 - Typed DTOs (`MigrationRecord`)
 
-[1.2.0]: https://github.com/vherbaut/laravel-data-migrations/compare/1.1.2...HEAD
+[1.3.0]: https://github.com/vherbaut/laravel-data-migrations/compare/1.2.0...HEAD
+[1.2.0]: https://github.com/vherbaut/laravel-data-migrations/compare/1.1.2...1.2.0
 [1.1.2]: https://github.com/vherbaut/laravel-data-migrations/compare/1.1.1...1.1.2
 [1.1.1]: https://github.com/vherbaut/laravel-data-migrations/compare/1.1.0...1.1.1
 [1.1.0]: https://github.com/vherbaut/laravel-data-migrations/compare/1.0.3...1.1.0

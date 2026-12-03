@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" width="960" height="450" role="img" aria-label="Terminal demo"><style>text{font:14px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:pre}</style><rect width="960" height="450" rx="8" fill="#282c34"/><circle cx="22" cy="20" r="6" fill="#ff5f56"/><circle cx="42" cy="20" r="6" fill="#ffbd2e"/><circle cx="62" cy="20" r="6" fill="#27c93f"/>
+<text x="20" y="58" fill="#ffffff" xml:space="preserve">$ php artisan data:migrate</text>
+<text x="20" y="78" fill="#e5c07b" xml:space="preserve">Migrating: 2026_12_01_093000_split_user_names</text>
+<text x="20" y="98" fill="#abb2bf" xml:space="preserve">Splitting names...</text>
+<text x="20" y="118" fill="#abb2bf" xml:space="preserve"> 5000/5000 [▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓] 100%</text>
+<text x="20" y="138" fill="#98c379" xml:space="preserve">Migrated: 2026_12_01_093000_split_user_names (179ms, 5000 rows)</text>
+<text x="20" y="178" fill="#ffffff" xml:space="preserve">$ php artisan data:status</text>
+<text x="20" y="198" fill="#abb2bf" xml:space="preserve">+------------------------------------+-------+-----------+-------+----------+---------------------+</text>
+<text x="20" y="218" fill="#abb2bf" xml:space="preserve">| Migration                          | Batch | Status    | Rows  | Duration | Ran At              |</text>
+<text x="20" y="238" fill="#abb2bf" xml:space="preserve">+------------------------------------+-------+-----------+-------+----------+---------------------+</text>
+<text x="20" y="258" fill="#abb2bf" xml:space="preserve">| 2026_12_01_093000_split_user_names | 1     | Completed | 5,000 | 179ms    | 2026-12-03 12:25:18 |</text>
+<text x="20" y="278" fill="#abb2bf" xml:space="preserve">+------------------------------------+-------+-----------+-------+----------+---------------------+</text>
+<text x="20" y="318" fill="#abb2bf" xml:space="preserve">Total: 1 | Pending: 0 | Completed: 1 | Failed: 0 | Orphaned: 0</text>
+<text x="20" y="358" fill="#ffffff" xml:space="preserve">$ php artisan data:rollback</text>
+<text x="20" y="378" fill="#e5c07b" xml:space="preserve">Rolling back: 2026_12_01_093000_split_user_names</text>
+<text x="20" y="398" fill="#98c379" xml:space="preserve">Rolled back: 2026_12_01_093000_split_user_names</text>
+<text x="20" y="418" fill="#abb2bf" xml:space="preserve">1 migration(s) rolled back.</text>
+</svg>
