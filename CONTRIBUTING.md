@@ -81,7 +81,7 @@ composer phpstan
 
 - **PHPStan Level 5**: All code must pass PHPStan analysis at level 5
 - **Tests Required**: New features must include tests
-- **Documentation**: Update README.md for user-facing changes
+- **Documentation**: Update `docs/` and `docs/fr/` for user-facing changes
 
 ### Commit Messages
 
@@ -114,6 +114,9 @@ composer test
 
 # Run with coverage
 ./vendor/bin/pest --coverage
+
+# Run on MySQL (or pgsql). Every table of the database is dropped before each test.
+TEST_DB_DRIVER=mysql TEST_DB_PORT=3306 TEST_DB_DATABASE=data_migrations_test TEST_DB_USERNAME=root ./vendor/bin/pest
 ```
 
 ### Writing Tests
@@ -151,7 +154,7 @@ If you need to add type annotations or ignores, document why.
 
 ## Documentation
 
-- Update README.md for new features
+- Update the pages of `docs/` and `docs/fr/` for new features, and README.md and README-FR.md (strict mirrors) when needed
 - Add PHPDoc blocks to public methods
 - Include code examples where helpful
 

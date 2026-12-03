@@ -33,3 +33,4 @@ bootstrap/cache/*.php
 
 # Private files
 CLAUDE.md
+/.claude/

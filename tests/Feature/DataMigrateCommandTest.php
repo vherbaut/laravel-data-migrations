@@ -2,9 +2,13 @@
 
 declare(strict_types=1);
 
+use Illuminate\Contracts\Console\Kernel;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
+use Vherbaut\DataMigrations\Commands\DataMigrateCommand;
+use Vherbaut\DataMigrations\Contracts\MigratorInterface;
 use Vherbaut\DataMigrations\Events\DataMigrationEnded;
+use Vherbaut\DataMigrations\Facades\DataMigrations;
 
 beforeEach(function (): void {
     // Ensure data migrations table exists
@@ -242,4 +246,105 @@ it('dispatches data migration events through the application dispatcher', functi
     $this->artisan('data:migrate', ['--force' => true])->assertSuccessful();
 
     expect($received)->toBe([basename($file, '.php')]);
+});
+
+it('fails without running anything when a migration is left running', function (): void {
+    $name = basename($this->createTestMigration('interrupted', dataMigrationContent('$this->affected(1);')), '.php');
+    insertDataMigrationRecord($name, 1, 'running');
+    $pending = basename($this->createTestMigration('pending', dataMigrationContent()), '.php');
+
+    $this->artisan('data:migrate', ['--force' => true])
+        ->expectsOutputToContain('Still recorded as running')
+        ->expectsOutputToContain($name)
+        ->expectsOutputToContain('--retry-interrupted')
+        ->assertFailed();
+
+    $this->assertDatabaseHas('data_migrations', ['migration' => $name, 'status' => 'running']);
+    $this->assertDatabaseMissing('data_migrations', ['migration' => $pending]);
+});
+
+it('reports the migrations left running during a dry run without failing', function (): void {
+    $name = basename($this->createTestMigration('interrupted', dataMigrationContent()), '.php');
+    insertDataMigrationRecord($name, 1, 'running');
+
+    $this->artisan('data:migrate', ['--dry-run' => true])
+        ->expectsOutputToContain('Still recorded as running')
+        ->assertSuccessful();
+});
+
+it('does not warn when no migration is left running', function (): void {
+    $this->createTestMigration('regular', dataMigrationContent());
+
+    $this->artisan('data:migrate', ['--force' => true])
+        ->doesntExpectOutputToContain('--retry-interrupted')
+        ->assertSuccessful();
+});
+
+it('runs interrupted migrations again with --retry-interrupted', function (): void {
+    $name = basename($this->createTestMigration('interrupted', dataMigrationContent('$this->affected(7);')), '.php');
+    insertDataMigrationRecord($name, 1, 'running');
+
+    $this->artisan('data:migrate', ['--force' => true, '--retry-interrupted' => true])
+        ->expectsOutputToContain('Migrated:')
+        ->assertSuccessful();
+
+    expect(DB::table('data_migrations')->count())->toBe(1);
+    $this->assertDatabaseHas('data_migrations', ['migration' => $name, 'status' => 'completed', 'rows_affected' => 7]);
+});
+
+it('leaves interrupted migrations untouched when the row threshold is declined', function (): void {
+    config()->set('data-migrations.safety.confirm_threshold', 10);
+    $name = basename($this->createTestMigration('interrupted', dataMigrationContent(
+        '',
+        'public function getEstimatedRows(): ?int { return 50; }',
+    )), '.php');
+    insertDataMigrationRecord($name, 1, 'running');
+
+    $this->artisan('data:migrate', ['--retry-interrupted' => true])
+        ->expectsConfirmation('Do you wish to continue?', 'no')
+        ->assertFailed();
+
+    $this->assertDatabaseHas('data_migrations', ['migration' => $name, 'status' => 'running']);
+});
+
+it('does not touch interrupted migrations during a dry run', function (): void {
+    $name = basename($this->createTestMigration('interrupted', dataMigrationContent()), '.php');
+    insertDataMigrationRecord($name, 1, 'running');
+
+    $this->artisan('data:migrate', ['--dry-run' => true, '--retry-interrupted' => true])
+        ->expectsOutputToContain("[DRY RUN] {$name}")
+        ->assertSuccessful();
+
+    $this->assertDatabaseHas('data_migrations', ['migration' => $name, 'status' => 'running']);
+});
+
+it('ignores interrupted migrations whose file is outside the given paths', function (): void {
+    insertDataMigrationRecord('2020_01_01_000000_elsewhere', 1, 'running');
+
+    $this->artisan('data:migrate', ['--force' => true, '--retry-interrupted' => true])->assertSuccessful();
+
+    $this->assertDatabaseHas('data_migrations', ['migration' => '2020_01_01_000000_elsewhere', 'status' => 'running']);
+});
+
+it('does not write to the tracking table with --retry-interrupted when the migrator is faked', function (): void {
+    $name = basename($this->createTestMigration('interrupted', dataMigrationContent()), '.php');
+    insertDataMigrationRecord($name, 1, 'running');
+    DataMigrations::fake();
+
+    $this->artisan('data:migrate', ['--force' => true, '--retry-interrupted' => true])->assertSuccessful();
+
+    $this->assertDatabaseHas('data_migrations', ['migration' => $name, 'status' => 'running']);
+});
+
+it('keeps running for subclasses redeclaring the signature without --retry-interrupted', function (): void {
+    $command = new class(app(MigratorInterface::class)) extends DataMigrateCommand
+    {
+        protected $signature = 'app:data-migrate {--dry-run} {--force} {--step} {--no-confirm} {--path=*} {--realpath}';
+    };
+    app(Kernel::class)->registerCommand($command);
+    $this->createTestMigration('from_subclass', dataMigrationContent());
+
+    $this->artisan('app:data-migrate', ['--force' => true])->assertSuccessful();
+
+    $this->assertDatabaseHas('data_migrations', ['status' => 'completed']);
 });

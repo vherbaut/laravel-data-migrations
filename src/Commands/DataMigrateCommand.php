@@ -11,6 +11,7 @@ use Throwable;
 use Vherbaut\DataMigrations\Commands\Concerns\IsolatesDataMigrations;
 use Vherbaut\DataMigrations\Commands\Concerns\ResolvesMigrationPaths;
 use Vherbaut\DataMigrations\Contracts\MigratorInterface;
+use Vherbaut\DataMigrations\DTO\MigrationRecord;
 use Vherbaut\DataMigrations\Exceptions\MigrationException;
 
 /**
@@ -32,6 +33,7 @@ class DataMigrateCommand extends Command implements Isolatable
                             {--force : Force the operation to run in production}
                             {--step : Force the migrations to be run so they can be rolled back individually}
                             {--no-confirm : Skip row count confirmation}
+                            {--retry-interrupted : Run again the migrations a killed process left recorded as running}
                             {--path=* : The path(s) to the data migration files to use}
                             {--realpath : Indicate any provided migration file paths are pre-resolved absolute paths}';
 
@@ -98,6 +100,16 @@ class DataMigrateCommand extends Command implements Isolatable
             $this->info('');
             $this->info('=== DRY RUN MODE ===');
             $this->info('');
+        }
+
+        $interrupted = $this->getInterruptedMigrations();
+
+        if ($this->shouldRetryInterrupted()) {
+            $options['retry'] = array_keys($interrupted);
+        }
+
+        if (! $this->confirmNothingInterrupted($interrupted) && ! $options['dry-run']) {
+            return self::FAILURE;
         }
 
         // Check confirm threshold before running
@@ -175,6 +187,11 @@ class DataMigrateCommand extends Command implements Isolatable
         }
 
         $pendingMigrations = $this->migrator->getPendingMigrations();
+
+        if ($this->shouldRetryInterrupted()) {
+            array_push($pendingMigrations, ...array_keys($this->getInterruptedMigrations()));
+        }
+
         $totalEstimatedRows = 0;
 
         foreach ($pendingMigrations as $file) {
@@ -194,5 +211,67 @@ class DataMigrateCommand extends Command implements Isolatable
         }
 
         return true;
+    }
+
+    /**
+     * Get the migrations still recorded as running, by file.
+     *
+     * @return array<string, string>
+     */
+    protected function getInterruptedMigrations(): array
+    {
+        $running = $this->migrator->getRepository()->getMigrations()
+            ->filter(fn (MigrationRecord $record): bool => $record->status === 'running')
+            ->pluck('migration')
+            ->all();
+
+        $interrupted = [];
+
+        foreach ($this->migrator->getMigrationFiles() as $file) {
+            $name = $this->migrator->getMigrationName($file);
+
+            if (in_array($name, $running, true)) {
+                $interrupted[$file] = $name;
+            }
+        }
+
+        return $interrupted;
+    }
+
+    /**
+     * Determine if the run may proceed, reporting the migrations still recorded as running.
+     *
+     * @param array<string, string> $interrupted
+     * @return bool
+     */
+    protected function confirmNothingInterrupted(array $interrupted): bool
+    {
+        if ($interrupted === []) {
+            return true;
+        }
+
+        if ($this->shouldRetryInterrupted()) {
+            return true;
+        }
+
+        $this->error('Still recorded as running:');
+
+        foreach ($interrupted as $name) {
+            $this->line("  {$name}");
+        }
+
+        $this->warn('If no other process is running them, check their data then use --retry-interrupted.');
+
+        return false;
+    }
+
+    /**
+     * Whether --retry-interrupted was given. Subclasses may redeclare the signature without it.
+     *
+     * @return bool
+     */
+    protected function shouldRetryInterrupted(): bool
+    {
+        return $this->hasOption('retry-interrupted') && (bool) $this->option('retry-interrupted');
     }
 }
